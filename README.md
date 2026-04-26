@@ -15,17 +15,18 @@ NLP8504-RT/
 │
 ├── notebooks/
 │   ├── data_preparation.ipynb
-│   ├── task1.ipynb
-│   ├── task2.ipynb
-│   ├── task3.ipynb
-│   ├── task4.ipynb
-│   └── visualization_analysis.ipynb
+│   ├── task1_surprisal.ipynb
+│   ├── task2_uncertainty.ipynb
+│   ├── task3_fixed_surprisal.ipynb
+│   ├── task4_internal_signals.ipynb
+│   └── visualization_and_analysis.ipynb
 │
 ├── src/
-│   ├── lm_features.py
+│   ├── __init__.py
 │   ├── evaluation.py
-│   ├── utils.py
-│   └── style.py
+│   ├── lm_features.py
+│   ├── style.py
+│   └── utils.py
 │
 └── README.md
 ````

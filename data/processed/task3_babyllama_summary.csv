@@ -1,0 +1,3 @@
+feature,mean_baseline_ll,mean_full_ll,mean_delta_ll
+babyllama_surprisal_vanilla,2315.1664552335587,2436.6601871963067,121.49373196274792
+babyllama_surprisal_fixed,2315.1664552335587,2431.1579990244927,115.99154379093397

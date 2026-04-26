@@ -41,6 +41,22 @@ def get_bow_token_ids(tokenizer):
     ]
     return bow_token_ids
 
+def _js_divergence_from_probs(p: torch.Tensor, q: torch.Tensor, eps: float = 1e-12) -> float:
+    """
+    Jensen-Shannon divergence between two probability vectors.
+    - Oh, B.-D. & Schuler, W. (2022).
+      Entropy- and Distance-Based Predictors From GPT-2 Attention Patterns
+      Predict Reading Times Over and Above GPT-2 Surprisal.
+    """
+    p = p / p.sum().clamp_min(eps)
+    q = q / q.sum().clamp_min(eps)
+    m = 0.5 * (p + q)
+
+    kl_pm = (p * (torch.log(p.clamp_min(eps)) - torch.log(m.clamp_min(eps)))).sum()
+    kl_qm = (q * (torch.log(q.clamp_min(eps)) - torch.log(m.clamp_min(eps)))).sum()
+
+    return float((0.5 * (kl_pm + kl_qm)).item())
+
 
 @torch.no_grad()
 def compute_word_surprisals_chunked(
@@ -197,10 +213,11 @@ def compute_word_surprisals_fixed_chunked(
     bow_token_ids,
     stride=32,
     feature_prefix="babyllama",
+    max_len_override=None,
 ):
-    max_len = tokenizer.model_max_length
+    max_len = max_len_override or tokenizer.model_max_length
     if max_len is None or max_len > 100000:
-        max_len = 128
+        max_len = 1024
 
     enc = tokenizer(
         paragraph_text,
@@ -247,10 +264,12 @@ def compute_word_surprisals_fixed_chunked(
                     "bow_mass_at_this_step": float(bow_mass[i].item()),
                 }
 
-    rows = []
     vanilla_col = f"{feature_prefix}_surprisal_vanilla"
     fixed_col = f"{feature_prefix}_surprisal_fixed"
+    bow_before_col = f"{feature_prefix}_bow_mass_before"
+    bow_after_col = f"{feature_prefix}_bow_mass_after"
 
+    rows = []
     for word_idx, (word, w_start, w_end) in enumerate(word_spans, start=1):
         word_token_keys = sorted([
             key for key in token_info.keys()
@@ -263,12 +282,15 @@ def compute_word_surprisals_fixed_chunked(
                 "word_from_text": word,
                 vanilla_col: np.nan,
                 fixed_col: np.nan,
-                "bow_mass_before": np.nan,
-                "bow_mass_after": np.nan,
+                bow_before_col: np.nan,
+                bow_after_col: np.nan,
             })
             continue
 
-        vanilla_surprisal = sum(token_info[key]["token_surprisal"] for key in word_token_keys)
+        vanilla_surprisal = sum(
+            token_info[key]["token_surprisal"]
+            for key in word_token_keys
+        )
 
         first_key = word_token_keys[0]
         bow_mass_before = token_info[first_key]["bow_mass_at_this_step"]
@@ -291,15 +313,19 @@ def compute_word_surprisals_fixed_chunked(
         ):
             fixed_surprisal = np.nan
         else:
-            fixed_surprisal = vanilla_surprisal - np.log(bow_mass_before) + np.log(bow_mass_after)
+            fixed_surprisal = (
+                vanilla_surprisal
+                - np.log(bow_mass_before)
+                + np.log(bow_mass_after)
+            )
 
         rows.append({
             "IA_ID": word_idx,
             "word_from_text": word,
             vanilla_col: vanilla_surprisal,
             fixed_col: fixed_surprisal,
-            "bow_mass_before": bow_mass_before,
-            "bow_mass_after": bow_mass_after,
+            bow_before_col: bow_mass_before,
+            bow_after_col: bow_mass_after,
         })
 
     return pd.DataFrame(rows)
@@ -315,6 +341,16 @@ def compute_word_lm_signals_chunked(
     hidden_layer_idx=-1,
     feature_prefix=None,
 ):
+    """
+    Compute word-level LM-internal signals from a causal LM.
+    - Attention entropy / distance:
+      Oh & Schuler (2022), EMNLP.
+    - Entropy reduction:
+      Frank (2013); Lowder et al. (2018).
+    - Prediction margin:
+      simple competition-style confidence signal.
+    - Surprisal-weighted representation update
+    """
     max_len = tokenizer.model_max_length
     if max_len is None or max_len > 100000:
         max_len = 128
@@ -340,12 +376,20 @@ def compute_word_lm_signals_chunked(
         dist_col = "lm_attention_distance"
         hidden_col = "lm_hidden_norm"
         change_col = "lm_layer_change_norm"
+        er_col = "lm_entropy_reduction"
+        shift_col = "lm_attention_shift_jsd"
+        margin_col = "lm_prediction_margin"
+        swru_col = "lm_surprisal_weighted_layer_change"
     else:
         top1_col = f"{feature_prefix}_top1_confidence"
         ent_col = f"{feature_prefix}_attention_entropy"
         dist_col = f"{feature_prefix}_attention_distance"
         hidden_col = f"{feature_prefix}_hidden_norm"
         change_col = f"{feature_prefix}_layer_change_norm"
+        er_col = f"{feature_prefix}_entropy_reduction"
+        shift_col = f"{feature_prefix}_attention_shift_jsd"
+        margin_col = f"{feature_prefix}_prediction_margin"
+        swru_col = f"{feature_prefix}_surprisal_weighted_layer_change"
 
     for w in range(n_windows):
         input_ids = torch.tensor([enc["input_ids"][w]], device=device)
@@ -359,56 +403,101 @@ def compute_word_lm_signals_chunked(
             output_hidden_states=True,
         )
 
-        logits = outputs.logits
-        attentions = outputs.attentions
-        hidden_states = outputs.hidden_states
+        logits = outputs.logits                         # [1, seq, vocab]
+        attentions = outputs.attentions             # tuple of [1, heads, seq, seq]
+        hidden_states = outputs.hidden_states       # tuple of [1, seq, d]
 
         if attentions is None:
             raise ValueError("attentions=None; eager attention is required")
 
-        log_probs = F.log_softmax(logits[:, :-1, :], dim=-1).squeeze(0)
+        # Distribution used to predict token at position t is logits[:, t-1, :]
+        log_probs = F.log_softmax(logits[:, :-1, :], dim=-1).squeeze(0)   # [seq-1, vocab]
         probs = torch.exp(log_probs)
+
         top1_conf = probs.max(dim=-1).values
+        entropy_before = -(probs * log_probs).sum(dim=-1)
 
-        attn_layer = attentions[attention_layer_idx].squeeze(0)
-        mean_attn = attn_layer.mean(dim=0)
+        # Observed token surprisal at each prediction step
+        target_ids = input_ids[:, 1:].squeeze(0)
+        token_log_probs = log_probs.gather(
+            dim=-1,
+            index=target_ids.unsqueeze(-1)
+        ).squeeze(-1)
+        token_surprisal = -token_log_probs
 
-        h_curr = hidden_states[hidden_layer_idx].squeeze(0)
-        h_prev = hidden_states[hidden_layer_idx - 1].squeeze(0)
+        # Prediction margin = p1 - p2
+        top2_probs = torch.topk(probs, k=2, dim=-1).values
+        prediction_margin = top2_probs[:, 0] - top2_probs[:, 1]
 
-        pred_offsets = offsets[1:]
+        # Attention
+        attn_layer = attentions[attention_layer_idx].squeeze(0)   # [heads, seq, seq]
+        mean_attn = attn_layer.mean(dim=0)                        # [seq, seq]
+
+        # Hidden states
+        h_curr = hidden_states[hidden_layer_idx].squeeze(0)       # [seq, d]
+        h_prev = hidden_states[hidden_layer_idx - 1].squeeze(0)   # [seq, d]
+
+        pred_offsets = offsets[1:]  
 
         for i, (tok_start, tok_end) in enumerate(pred_offsets):
             if tok_start == tok_end == 0:
                 continue
 
             key = (tok_start, tok_end)
-            pos = i + 1
+            pos = i + 1  
 
             if key in token_info:
                 continue
 
-            attn_vec = mean_attn[pos, :pos + 1]
-            attn_vec = attn_vec / attn_vec.sum().clamp_min(1e-12)
 
-            attn_entropy = -(attn_vec * torch.log(attn_vec.clamp_min(1e-12))).sum().item()
+            attn_vec_full = mean_attn[pos, :pos + 1]
+            attn_vec_full = attn_vec_full / attn_vec_full.sum().clamp_min(1e-12)
 
-            indices = torch.arange(pos + 1, device=attn_vec.device)
+            attn_entropy = float(
+                -(attn_vec_full * torch.log(attn_vec_full.clamp_min(1e-12))).sum().item()
+            )
+
+            indices = torch.arange(pos + 1, device=attn_vec_full.device)
             backward_dist = (pos - indices).float()
-            attn_distance = (attn_vec * backward_dist).sum().item()
+            attn_distance = float((attn_vec_full * backward_dist).sum().item())
 
-            hidden_norm = torch.norm(h_curr[pos], p=2).item()
-            layer_change_norm = torch.norm(h_curr[pos] - h_prev[pos], p=2).item()
+            # Attention shift:
+            # Compare:
+            # - previous token's attention over context positions [0..pos-1)
+            # - current token's attention over previous context positions [0..pos-1)
+            if pos >= 2:
+                prev_attn = mean_attn[pos - 1, :pos]  
+                curr_prev_only = mean_attn[pos, :pos]    
+
+                prev_attn = prev_attn / prev_attn.sum().clamp_min(1e-12)
+                curr_prev_only = curr_prev_only / curr_prev_only.sum().clamp_min(1e-12)
+
+                attn_shift_jsd = _js_divergence_from_probs(prev_attn, curr_prev_only)
+            else:
+                attn_shift_jsd = np.nan
+
+            hidden_norm = float(torch.norm(h_curr[pos], p=2).item())
+            layer_change_norm = float(torch.norm(h_curr[pos] - h_prev[pos], p=2).item())
+
+
+            surprisal_weighted_layer_change = float(
+                (token_surprisal[i] * layer_change_norm).item()
+            )
 
             token_info[key] = {
                 top1_col: float(top1_conf[i].item()),
-                ent_col: float(attn_entropy),
-                dist_col: float(attn_distance),
-                hidden_col: float(hidden_norm),
-                change_col: float(layer_change_norm),
+                ent_col: attn_entropy,
+                dist_col: attn_distance,
+                hidden_col: hidden_norm,
+                change_col: layer_change_norm,
+                er_col: float(entropy_before[i].item()),   # entropy before token
+                shift_col: attn_shift_jsd,
+                margin_col: float(prediction_margin[i].item()),
+                swru_col: surprisal_weighted_layer_change,
             }
 
     rows = []
+
     for word_idx, (word, w_start, w_end) in enumerate(word_spans, start=1):
         word_token_keys = sorted([
             key for key in token_info.keys()
@@ -424,8 +513,32 @@ def compute_word_lm_signals_chunked(
                 dist_col: np.nan,
                 hidden_col: np.nan,
                 change_col: np.nan,
+                er_col: np.nan,
+                shift_col: np.nan,
+                margin_col: np.nan,
+                swru_col: np.nan,
             })
             continue
+
+        first_key = word_token_keys[0]
+
+        next_token_keys = sorted([
+            key for key in token_info.keys()
+            if key[0] >= w_end
+        ])
+
+        entropy_before_word = token_info[first_key][er_col]
+
+        if len(next_token_keys) > 0:
+            first_next_key = next_token_keys[0]
+            entropy_after_word = token_info[first_next_key][er_col]
+            entropy_reduction = entropy_before_word - entropy_after_word
+        else:
+            entropy_reduction = np.nan
+
+        shift_vals = [token_info[k][shift_col] for k in word_token_keys]
+        shift_vals = [v for v in shift_vals if np.isfinite(v)]
+        shift_value = np.mean(shift_vals) if len(shift_vals) > 0 else np.nan
 
         rows.append({
             "IA_ID": word_idx,
@@ -435,6 +548,10 @@ def compute_word_lm_signals_chunked(
             dist_col: np.mean([token_info[k][dist_col] for k in word_token_keys]),
             hidden_col: np.mean([token_info[k][hidden_col] for k in word_token_keys]),
             change_col: np.mean([token_info[k][change_col] for k in word_token_keys]),
+            er_col: entropy_reduction,
+            shift_col: shift_value,
+            margin_col: np.mean([token_info[k][margin_col] for k in word_token_keys]),
+            swru_col: np.mean([token_info[k][swru_col] for k in word_token_keys]),
         })
 
     return pd.DataFrame(rows)
